@@ -1,0 +1,313 @@
+name: tagrag
+
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-production}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: mysql+asyncmy://tagrag:${MYSQL_PASSWORD:-tagrag_change_me}@mysql:3306/tagrag?charset=utf8mb4
+  REDIS_URL: redis://redis:6379/0
+  MILVUS_URI: http://milvus:19530
+  MILVUS_COLLECTION: ${MILVUS_COLLECTION:-tagrag_chunks}
+  MINIO_ENDPOINT: minio:9000
+  MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-tagragminio}
+  MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-tagragminio_change_me}
+  MINIO_BUCKET: ${MINIO_BUCKET:-tagrag}
+  MINIO_SECURE: "false"
+  MODEL_SERVICE_URL: http://models:8000
+  MINERU_URL: http://mineru:8001
+  PARSER_MODE: ${PARSER_MODE:-auto}
+  LLM_BASE_URL: ${LLM_BASE_URL:-}
+  LLM_API_KEY: ${LLM_API_KEY:-}
+  LLM_MODEL: ${LLM_MODEL:-}
+  LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+  RERANK_ENABLED: ${RERANK_ENABLED:-true}
+  RERANK_THRESHOLD: ${RERANK_THRESHOLD:-0.62}
+  QA_FUZZY_THRESHOLD: ${QA_FUZZY_THRESHOLD:-0.9}
+  RRF_K: ${RRF_K:-60}
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: tagrag-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+00:00
+      - --innodb-buffer-pool-size=512M
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_change_me}
+      MYSQL_DATABASE: tagrag
+      MYSQL_USER: tagrag
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-tagrag_change_me}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p\"$${MYSQL_ROOT_PASSWORD}\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 40s
+    networks: [tagrag]
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: tagrag-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "900", "1"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 20
+    networks: [tagrag]
+
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    container_name: tagrag-minio
+    restart: unless-stopped
+    command: server /minio_data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-tagragminio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-tagragminio_change_me}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/minio_data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks: [tagrag]
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    container_name: tagrag-etcd
+    restart: unless-stopped
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls=http://0.0.0.0:2379 --data-dir /etcd
+    volumes:
+      - etcd_data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    networks: [tagrag]
+
+  milvus:
+    image: milvusdb/milvus:v2.5.10
+    container_name: tagrag-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-tagragminio}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-tagragminio_change_me}
+      MINIO_BUCKET_NAME: milvus
+      COMMON_STORAGETYPE: minio
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${MILVUS_PORT:-19530}:19530"
+      - "127.0.0.1:${MILVUS_HEALTH_PORT:-9091}:9091"
+    volumes:
+      - milvus_data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9091/healthz"]
+      interval: 15s
+      timeout: 8s
+      retries: 30
+      start_period: 60s
+    networks: [tagrag]
+
+  models:
+    build:
+      context: ./model_service
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-}
+    image: tagrag-models:1.0.0
+    container_name: tagrag-models
+    restart: unless-stopped
+    environment:
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      RERANKER_MODEL: ${RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}
+      RERANKER_ENABLED: ${RERANKER_ENABLED:-true}
+      PRELOAD_MODELS: ${PRELOAD_MODELS:-true}
+      DEVICE: ${MODEL_DEVICE:-cpu}
+      USE_FP16: ${MODEL_USE_FP16:-false}
+      BATCH_SIZE: ${MODEL_BATCH_SIZE:-8}
+      MODEL_CONCURRENCY: ${MODEL_CONCURRENCY:-1}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+      HF_HUB_ENABLE_HF_TRANSFER: "0"
+      HF_HUB_DISABLE_XET: ${HF_HUB_DISABLE_XET:-1}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${MODEL_SERVICE_PORT:-8002}:8000"
+    volumes:
+      - model_cache:/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 8s
+      retries: 12
+      start_period: 600s
+    networks: [tagrag]
+
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-}
+    image: tagrag-app:1.0.0
+    container_name: tagrag-app
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *app-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [tagrag]
+
+  worker:
+    image: tagrag-app:1.0.0
+    container_name: tagrag-worker
+    restart: unless-stopped
+    command: ["arq", "app.worker.WorkerSettings"]
+    healthcheck:
+      disable: true
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *app-env
+    depends_on:
+      app:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    networks: [tagrag]
+
+  mineru:
+    profiles: ["mineru"]
+    build:
+      context: ./mineru_service
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        DEBIAN_MIRROR: ${DEBIAN_MIRROR:-}
+    image: tagrag-mineru:1.0.0
+    container_name: tagrag-mineru
+    restart: unless-stopped
+    environment:
+      MINERU_TIER: ${MINERU_TIER:-flash}
+      MINERU_OCR_MODE: ${MINERU_OCR_MODE:-auto}
+      MINERU_MODEL_SOURCE: ${MINERU_MODEL_SOURCE:-huggingface}
+      MINERU_TIMEOUT: ${MINERU_TIMEOUT:-1800}
+      MINERU_CONCURRENCY: ${MINERU_CONCURRENCY:-1}
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+      HF_HUB_DISABLE_XET: ${HF_HUB_DISABLE_XET:-1}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${MINERU_PORT:-8001}:8001"
+    volumes:
+      - mineru_cache:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    networks: [tagrag]
+
+  attu:
+    profiles: ["tools"]
+    image: zilliz/attu:v2.5
+    container_name: tagrag-attu
+    restart: unless-stopped
+    environment:
+      MILVUS_URL: milvus:19530
+    ports:
+      - "127.0.0.1:${ATTU_PORT:-3000}:3000"
+    depends_on:
+      milvus:
+        condition: service_healthy
+    networks: [tagrag]
+
+  adminer:
+    profiles: ["tools"]
+    image: adminer:4
+    container_name: tagrag-adminer
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: mysql
+    ports:
+      - "127.0.0.1:${ADMINER_PORT:-8080}:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks: [tagrag]
+
+volumes:
+  mysql_data:
+  redis_data:
+  minio_data:
+  etcd_data:
+  milvus_data:
+  model_cache:
+  mineru_cache:
+
+networks:
+  tagrag:
+    driver: bridge

@@ -1,0 +1,10 @@
+fastapi==0.116.1
+uvicorn[standard]==0.35.0
+pydantic==2.11.7
+numpy==2.2.6
+torch==2.7.1
+# FlagEmbedding 1.4 passes ``dtype=`` to AutoModel.from_pretrained; the
+# ``dtype`` alias was introduced in Transformers 4.56. On 4.53 that kwarg is
+# forwarded to XLMRobertaModel and model loading fails.
+FlagEmbedding==1.4.2
+transformers==4.56.1
